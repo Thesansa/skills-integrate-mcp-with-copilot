@@ -9,7 +9,17 @@ from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
 import os
+from fastapi import FastAPI, HTTPException
+from fastapi.staticfiles import StaticFiles
+from fastapi.responses import RedirectResponse
+import os
 from pathlib import Path
+from typing import List
+
+# Database imports
+from sqlalchemy import create_engine, Column, Integer, String, ForeignKey, Text
+from sqlalchemy.orm import sessionmaker, declarative_base, relationship
+
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -19,8 +29,59 @@ current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
 
-# In-memory activity database
-activities = {
+
+# --- Persistence setup (SQLite + SQLAlchemy) ---
+BASE_DIR = Path(__file__).resolve().parent.parent
+DB_PATH = BASE_DIR / "data.db"
+DB_URL = f"sqlite:///{DB_PATH}"
+
+engine = create_engine(DB_URL, connect_args={"check_same_thread": False})
+SessionLocal = sessionmaker(bind=engine)
+Base = declarative_base()
+
+
+class Activity(Base):
+    __tablename__ = "activities"
+    id = Column(Integer, primary_key=True)
+    name = Column(String, unique=True, index=True, nullable=False)
+    description = Column(Text, default="")
+    schedule = Column(String, default="")
+    max_participants = Column(Integer, default=0)
+    registrations = relationship("Registration", back_populates="activity", cascade="all, delete-orphan")
+
+
+class Registration(Base):
+    __tablename__ = "registrations"
+    id = Column(Integer, primary_key=True)
+    activity_id = Column(Integer, ForeignKey("activities.id"), nullable=False)
+    email = Column(String, index=True, nullable=False)
+    activity = relationship("Activity", back_populates="registrations")
+
+
+def init_db_and_migrate(initial_activities: dict):
+    Base.metadata.create_all(bind=engine)
+    session = SessionLocal()
+    try:
+        existing = session.query(Activity).count()
+        if existing == 0:
+            # seed DB from provided dict
+            for name, data in initial_activities.items():
+                act = Activity(name=name,
+                               description=data.get("description", ""),
+                               schedule=data.get("schedule", ""),
+                               max_participants=data.get("max_participants", 0))
+                session.add(act)
+                session.flush()
+                for email in data.get("participants", []):
+                    reg = Registration(activity_id=act.id, email=email)
+                    session.add(reg)
+            session.commit()
+    finally:
+        session.close()
+
+
+# Original in-memory activities used only to seed the database on first run
+INITIAL_ACTIVITIES = {
     "Chess Club": {
         "description": "Learn strategies and compete in chess tournaments",
         "schedule": "Fridays, 3:30 PM - 5:00 PM",
@@ -78,6 +139,20 @@ activities = {
 }
 
 
+@app.on_event("startup")
+def startup():
+    init_db_and_migrate(INITIAL_ACTIVITIES)
+
+
+def serialize_activity(act: Activity) -> dict:
+    return {
+        "description": act.description,
+        "schedule": act.schedule,
+        "max_participants": act.max_participants,
+        "participants": [r.email for r in act.registrations]
+    }
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
@@ -85,48 +160,54 @@ def root():
 
 @app.get("/activities")
 def get_activities():
-    return activities
+    session = SessionLocal()
+    try:
+        acts = session.query(Activity).all()
+        return {a.name: serialize_activity(a) for a in acts}
+    finally:
+        session.close()
 
 
 @app.post("/activities/{activity_name}/signup")
 def signup_for_activity(activity_name: str, email: str):
-    """Sign up a student for an activity"""
-    # Validate activity exists
-    if activity_name not in activities:
-        raise HTTPException(status_code=404, detail="Activity not found")
+    session = SessionLocal()
+    try:
+        activity = session.query(Activity).filter_by(name=activity_name).first()
+        if not activity:
+            raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Get the specific activity
-    activity = activities[activity_name]
+        # check already registered
+        exists = session.query(Registration).filter_by(activity_id=activity.id, email=email).first()
+        if exists:
+            raise HTTPException(status_code=400, detail="Student is already signed up")
 
-    # Validate student is not already signed up
-    if email in activity["participants"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Student is already signed up"
-        )
+        # check max participants
+        current = session.query(Registration).filter_by(activity_id=activity.id).count()
+        if activity.max_participants and current >= activity.max_participants:
+            raise HTTPException(status_code=400, detail="Activity is full")
 
-    # Add student
-    activity["participants"].append(email)
-    return {"message": f"Signed up {email} for {activity_name}"}
+        reg = Registration(activity_id=activity.id, email=email)
+        session.add(reg)
+        session.commit()
+        return {"message": f"Signed up {email} for {activity_name}"}
+    finally:
+        session.close()
 
 
 @app.delete("/activities/{activity_name}/unregister")
 def unregister_from_activity(activity_name: str, email: str):
-    """Unregister a student from an activity"""
-    # Validate activity exists
-    if activity_name not in activities:
-        raise HTTPException(status_code=404, detail="Activity not found")
+    session = SessionLocal()
+    try:
+        activity = session.query(Activity).filter_by(name=activity_name).first()
+        if not activity:
+            raise HTTPException(status_code=404, detail="Activity not found")
 
-    # Get the specific activity
-    activity = activities[activity_name]
+        reg = session.query(Registration).filter_by(activity_id=activity.id, email=email).first()
+        if not reg:
+            raise HTTPException(status_code=400, detail="Student is not signed up for this activity")
 
-    # Validate student is signed up
-    if email not in activity["participants"]:
-        raise HTTPException(
-            status_code=400,
-            detail="Student is not signed up for this activity"
-        )
-
-    # Remove student
-    activity["participants"].remove(email)
-    return {"message": f"Unregistered {email} from {activity_name}"}
+        session.delete(reg)
+        session.commit()
+        return {"message": f"Unregistered {email} from {activity_name}"}
+    finally:
+        session.close()
